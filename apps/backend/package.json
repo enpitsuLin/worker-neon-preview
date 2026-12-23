@@ -1,0 +1,31 @@
+{
+  "name": "@preview/backend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev:worker": "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV=false wrangler dev",
+    "build:worker": "tsc -p src/worker && wrangler deploy --dry-run --outdir dist/worker",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "typecheck": "tsc -p src/worker && tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@hono/zod-validator": "^0.9.1",
+    "@neondatabase/serverless": "1.2.2",
+    "drizzle-orm": "catalog:database",
+    "hono": "^4.6.5",
+    "pg": "^8.23.1",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@preview/tsconfig": "workspace:*",
+    "@types/node": "^24.12.2",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "catalog:database",
+    "typescript": "catalog:build",
+    "wrangler": "4.176.0"
+  }
+}

@@ -1,0 +1,19 @@
+packages:
+  - "apps/*"
+  - "tooling/*"
+
+catalogs:
+  build:
+    "@vitejs/plugin-react": ^6.0.1
+    typescript: ^5.9.3
+    vite: ^8.0.7
+  database:
+    drizzle-kit: ^1.0.0-rc.4
+    drizzle-orm: ^1.0.0-rc.4
+  lint:
+    "@biomejs/biome": ^2.4.10
+  react:
+    "@types/react": ^19.2.14
+    "@types/react-dom": ^19.2.3
+    react: ^19.2.4
+    react-dom: ^19.2.4

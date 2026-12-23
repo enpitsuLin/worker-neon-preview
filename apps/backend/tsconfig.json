@@ -1,0 +1,8 @@
+{
+  "extends": "@preview/tsconfig/base.json",
+  "compilerOptions": {
+    "lib": ["ES2022"],
+    "types": ["node"]
+  },
+  "include": ["./drizzle.config.ts", "./src/config.ts", "./src/db/**/*.ts"]
+}

@@ -1,0 +1,31 @@
+{
+  "name": "worker-neon-preview",
+  "private": true,
+  "description": "Minimal pnpm monorepo reproducing Cloudflare Workers + Neon PR previews",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev:web": "pnpm --filter @preview/web dev",
+    "dev:worker": "pnpm --filter @preview/backend dev:worker",
+    "build:web": "pnpm --filter @preview/web build:development",
+    "build:worker": "pnpm --filter @preview/backend build:worker",
+    "build": "pnpm build:web && pnpm build:worker",
+    "format": "biome format --write .",
+    "lint": "biome lint .",
+    "check": "biome check .",
+    "check:fix": "biome check --write .",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "clean": "pnpm -r --if-present clean && rm -rf node_modules"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "catalog:lint",
+    "typescript": "catalog:build"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

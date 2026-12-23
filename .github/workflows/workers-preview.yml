@@ -1,0 +1,316 @@
+name: Workers + Neon preview
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+
+env:
+  PR: ${{ github.event.number }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  build:
+    if: >-
+      github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+    permissions:
+      contents: read
+    concurrency:
+      group: workers-build-${{ github.event.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build Web and Worker at the PR head
+        env:
+          GIT_COMMIT: ${{ env.HEAD_SHA }}
+          VITE_GIT_COMMIT: ${{ env.HEAD_SHA }}
+        run: |
+          pnpm --filter @preview/web build:development
+          pnpm --filter @preview/backend build:worker
+          test -s apps/backend/dist/worker/index.js
+          jq -e '.gitCommit == env.HEAD_SHA' apps/web/dist/version.json
+      - uses: actions/upload-artifact@v4
+        id: bundle
+        with:
+          name: workers-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            apps/web/dist/
+            apps/backend/dist/worker/index.js
+            apps/backend/drizzle/
+      - if: vars.WORKERS_PREVIEW_ENABLED != 'true'
+        run: echo 'Build only. Set WORKERS_PREVIEW_ENABLED=true after configuring the workers-preview environment.' >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    if: >-
+      !cancelled() && vars.WORKERS_PREVIEW_ENABLED == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event.action == 'closed' || needs.build.result == 'success')
+    runs-on: ubuntu-latest
+    environment: workers-preview
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: workers-publish-${{ github.event.number }}
+      # A late build must not evict a pending close event.
+      queue: max
+    env:
+      NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
+      NEON_PARENT_BRANCH: ${{ vars.NEON_PARENT_BRANCH }}
+      PREVIEW: pr-${{ github.event.number }}
+    steps:
+      - name: Check current PR state
+        id: check
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number })
+            if (context.payload.action === 'closed') {
+              if (pr.state === 'closed') return 'delete'
+            } else if (pr.state === 'open' && pr.head.sha === process.env.HEAD_SHA) {
+              return 'deploy'
+            }
+            core.notice('Skipping stale PR event')
+            return 'skip'
+          result-encoding: string
+
+      - name: Remove the named Worker before deleting its database
+        if: steps.check.outputs.result == 'delete'
+        uses: actions/github-script@v8
+        env:
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}
+          NEON_KEY: ${{ secrets.NEON_API_KEY }}
+        with:
+          script: |
+            const { ACCOUNT, CF_TOKEN, PREVIEW, NEON_PROJECT_ID, NEON_KEY, NEON_PARENT_BRANCH } = process.env
+            if (!ACCOUNT || !CF_TOKEN || !NEON_KEY || !NEON_PROJECT_ID || !NEON_PARENT_BRANCH) throw Error('Missing preview configuration')
+            const worker = await fetch('https://api.cloudflare.com/client/v4/accounts/' + ACCOUNT +
+              '/workers/workers/worker-neon-preview/previews/' + PREVIEW, {
+              method: 'DELETE', headers: { Authorization: 'Bearer ' + CF_TOKEN }
+            })
+            const missing = worker.status === 404 && (await worker.json()).errors?.some(e => [10025, 10007, 10090].includes(e.code))
+            if (!worker.ok && !missing) throw Error('Worker deletion failed: ' + worker.status)
+            const url = 'https://console.neon.tech/api/v2/projects/' + NEON_PROJECT_ID + '/branches'
+            const headers = { Authorization: 'Bearer ' + NEON_KEY }
+            const name = 'preview/' + PREVIEW
+            const list = await fetch(url + '?search=' + encodeURIComponent(name), { headers })
+            if (!list.ok) throw Error('Neon lookup failed: ' + list.status)
+            const branch = (await list.json()).branches.find(b => b.name === name)
+            if (!branch) return
+            if (branch.protected || branch.default || branch.parent_id !== NEON_PARENT_BRANCH) throw Error('Unexpected Neon branch')
+            const deleted = await fetch(url + '/' + branch.id, { method: 'DELETE', headers })
+            if (!deleted.ok && deleted.status !== 404) throw Error('Neon deletion failed: ' + deleted.status)
+
+      # Only the base revision supplies executable tooling, dependencies and Wrangler config.
+      - uses: actions/checkout@v4
+        if: &deploy steps.check.outputs.result == 'deploy'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        if: *deploy
+      - uses: actions/setup-node@v4
+        if: *deploy
+        with:
+          node-version: 24
+      - if: *deploy
+        run: pnpm --filter @preview/backend... install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        if: *deploy
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: payload
+      - name: Validate deployment inputs and Neon baseline
+        if: *deploy
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}
+        run: |
+          : "${NEON_PROJECT_ID:?}" "${NEON_PARENT_BRANCH:?}" "${NEON_API_KEY:?}" "${CLOUDFLARE_ACCOUNT_ID:?}" "${CLOUDFLARE_API_TOKEN:?}"
+          test -s payload/backend/dist/worker/index.js
+          jq -e '.gitCommit == env.HEAD_SHA' payload/web/dist/version.json
+          curl -fsS -H "Authorization: Bearer $NEON_API_KEY" \
+            "https://console.neon.tech/api/v2/projects/$NEON_PROJECT_ID/branches/$NEON_PARENT_BRANCH/roles" |
+            jq -e 'if any(.roles[]; .name == "preview_app") then error("Use a baseline without preview_app; inherited credentials are not isolated") else true end' >/dev/null
+      - name: Create or reuse the PR branch
+        if: *deploy
+        id: neon
+        uses: neondatabase/create-branch-action@fb620d43d4c565abaf088b848a4e28e5c4ea4d9c # v6
+        with:
+          api_key: ${{ secrets.NEON_API_KEY }}
+          project_id: ${{ env.NEON_PROJECT_ID }}
+          parent_branch: ${{ env.NEON_PARENT_BRANCH }}
+          branch_name: preview/${{ env.PREVIEW }}
+          database: neondb
+          role: neondb_owner
+      - name: Validate PR branch ownership
+        if: *deploy
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          BRANCH_ID: ${{ steps.neon.outputs.branch_id }}
+        run: |
+          project="https://console.neon.tech/api/v2/projects/$NEON_PROJECT_ID"
+          curl -fsS -H "Authorization: Bearer $NEON_API_KEY" "$project/branches/$BRANCH_ID" |
+            jq -e '.branch | .parent_id == env.NEON_PARENT_BRANCH and .name == ("preview/" + env.PREVIEW) and (.protected | not) and (.default | not)' >/dev/null
+      - name: Apply only this PR's migrations using the direct owner connection
+        if: *deploy
+        working-directory: apps/backend
+        env:
+          MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.db_url }}
+        run: |
+          : "${MIGRATION_DATABASE_URL:?}"
+          mv drizzle drizzle-base
+          mv ../../payload/backend/drizzle drizzle
+          pnpm db:migrate
+      - name: Install Neon CLI without deployment credentials
+        if: *deploy
+        run: npm install --prefix "$RUNNER_TEMP/neon" --ignore-scripts --no-audit --no-fund neonctl@9.22.5
+      - name: Create or reuse a branch-local application login
+        if: *deploy
+        working-directory: apps/backend
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          BRANCH_ID: ${{ steps.neon.outputs.branch_id }}
+        run: |
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process'
+          import { writeFileSync } from 'node:fs'
+          import { Client } from 'pg'
+
+          const { NEON_PROJECT_ID, NEON_API_KEY, BRANCH_ID, RUNNER_TEMP } = process.env
+          const project = 'https://console.neon.tech/api/v2/projects/' + NEON_PROJECT_ID
+          async function neon(path) {
+            const response = await fetch(project + path, {
+              headers: { Authorization: 'Bearer ' + NEON_API_KEY },
+            })
+            if (!response.ok) throw Error('Neon request failed: ' + response.status)
+            return response.json()
+          }
+
+          const { roles } = await neon('/branches/' + BRANCH_ID + '/roles')
+          if (!roles.some(role => role.name === 'preview_app')) {
+            // The CLI prints the generated password. Never forward its output to Actions.
+            execFileSync(RUNNER_TEMP + '/neon/node_modules/.bin/neonctl', [
+              'roles', 'create', '--project-id', NEON_PROJECT_ID, '--branch', BRANCH_ID,
+              '--name', 'preview_app', '--access', 'read_write', '--database', 'neondb', '--schema', 'public',
+            ], { stdio: 'ignore' })
+          }
+
+          const params = new URLSearchParams({
+            branch_id: BRANCH_ID, database_name: 'neondb', role_name: 'preview_app', pooled: 'true',
+          })
+          const { uri } = await neon('/connection_uri?' + params)
+          if (!uri || new URL(uri).username !== 'preview_app') throw Error('Unexpected Neon login')
+          const client = new Client({ connectionString: uri, connectionTimeoutMillis: 15000 })
+          await client.connect()
+          try {
+            const { rows } = await client.query(`
+              SELECT current_user = 'preview_app'
+                AND NOT pg_has_role(current_user, 'neon_superuser', 'MEMBER')
+                AND NOT has_schema_privilege('public', 'CREATE')
+                AND bool_and(has_table_privilege(tbl, privilege)) AS allowed
+              FROM unnest(ARRAY['public.preview_notes']) AS t(tbl)
+              CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS p(privilege)
+            `)
+            if (!rows[0].allowed) throw Error('Unexpected preview_app privileges')
+          } finally {
+            await client.end()
+          }
+          writeFileSync(RUNNER_TEMP + '/runtime.json', JSON.stringify({ DATABASE_URL: uri }), { mode: 0o600 })
+          JS
+      - name: Recheck head before switching the preview
+        if: *deploy
+        id: latest
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number })
+            return pr.state === 'open' && pr.head.sha === process.env.HEAD_SHA
+      - name: Publish prebuilt assets and Worker
+        if: steps.latest.outputs.result == 'true'
+        id: worker
+        working-directory: apps/backend
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}
+        run: |
+          jq '.main = "../../payload/backend/dist/worker/index.js" | .no_bundle = true |
+              .assets.directory = "../../payload/web/dist"' wrangler.jsonc > preview.json
+          ./node_modules/.bin/wrangler preview --config preview.json --name "$PREVIEW" --tag "$HEAD_SHA" \
+            --ignore-base-config --secrets-file "$RUNNER_TEMP/runtime.json" --json > "$RUNNER_TEMP/preview.json"
+          url=$(jq -er 'first(.preview.urls[] | select(test("^https://[A-Za-z0-9.-]+[.]workers[.]dev/?$")))' "$RUNNER_TEMP/preview.json")
+          test -n "$url"
+          echo "url=${url%/}" >> "$GITHUB_OUTPUT"
+      - name: Verify Web revision and database readiness
+        if: steps.worker.outputs.url != ''
+        env:
+          URL: ${{ steps.worker.outputs.url }}
+        run: |
+          for attempt in {1..12}; do
+            if curl -fsS --max-time 10 "$URL/version.json?sha=$HEAD_SHA" | jq -e '.gitCommit == env.HEAD_SHA' >/dev/null &&
+               curl -fsS --max-time 10 "$URL/api/v1/health/ready" | jq -e '.status == "ok"' >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+      - name: Update the separate Workers preview comment
+        if: always() && (failure() || steps.worker.outputs.url != '' || steps.check.outputs.result == 'delete')
+        uses: actions/github-script@v8
+        env:
+          URL: ${{ steps.worker.outputs.url }}
+          STATUS: ${{ job.status }}
+        with:
+          script: |
+            const prefix = '<!-- workers-neon-preview'
+            const params = { ...context.repo, issue_number: context.issue.number }
+            const comments = await github.paginate(github.rest.issues.listComments, params)
+            const prior = comments.find(c => c.user.login === 'github-actions[bot]' && c.body?.startsWith(prefix))
+            const { URL, HEAD_SHA, STATUS, GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env
+            const run = GITHUB_SERVER_URL + '/' + GITHUB_REPOSITORY + '/actions/runs/' + GITHUB_RUN_ID
+            const closed = context.payload.action === 'closed'
+            const sha = HEAD_SHA.slice(0, 8)
+            let lastVerified = null
+            const meta = prior?.body.match(/^<!-- workers-neon-preview (\{[^\r\n]*\}) -->/)
+            if (meta) {
+              try {
+                const value = JSON.parse(meta[1]).lastVerified
+                if (typeof value === 'string' && /^[0-9a-f]{7,40}$/.test(value)) lastVerified = value
+              } catch {}
+            }
+            const nextVerified = STATUS !== 'success' ? lastVerified : closed ? null : sha
+            const header = prefix + ' ' + JSON.stringify({ lastVerified: nextVerified }) + ' -->'
+            const status = STATUS !== 'success' ? (closed ? 'Cleanup failed' : 'Deployment or verification failed') :
+              closed ? 'Preview removed' : '[Open preview](' + URL + ')'
+            const body = [header, '### Workers + Neon',
+              STATUS !== 'success' && lastVerified ? 'Last verified: ' + lastVerified : null,
+              status + ' · ' + sha + ' · [Run](' + run + ')'
+            ].filter(Boolean).join('\n')
+            if (prior) await github.rest.issues.updateComment({ ...context.repo, comment_id: prior.id, body })
+            else await github.rest.issues.createComment({ ...params, body })
