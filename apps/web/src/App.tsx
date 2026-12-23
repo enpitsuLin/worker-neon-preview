@@ -68,7 +68,7 @@ export function App() {
         padding: '0 16px',
       }}
     >
-      <h1>Workers + Neon PR Preview</h1>
+      <h1>Workers + Neon PR Preview (PR smoke test)</h1>
       <section>
         <h2>Status</h2>
         <ul>
